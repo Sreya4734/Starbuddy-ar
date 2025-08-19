@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Star Direction WebAR</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no"/>
+
+  <!-- A-Frame + AR.js (WebAR) -->
+  <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+  <script src="https://raw.githack.com/AR-js-org/AR.js/master/aframe/build/aframe-ar.js"></script>
+
+  <style>
+    body { margin:0; overflow:hidden; }
+    .ui {
+      position: fixed; left: 0; right: 0; top: 0;
+      background: rgba(0,0,0,.5); color:#fff; font-family: system-ui, sans-serif;
+      padding: .5rem .75rem; display:flex; gap:.75rem; align-items:center; z-index: 9999;
+    }
+    .ui button, .ui input { font-size: 14px; }
+    .chip { padding:.25rem .5rem; border:1px solid #fff; border-radius:999px; }
+    .small { font-size: 12px; opacity:.85; }
+    .notice { position:fixed; bottom:.5rem; left:0; right:0; text-align:center; color:#fff; text-shadow:0 1px 3px #000; }
+  </style>
+</head>
+<body>
+
+  <!-- Simple top UI -->
+  <div class="ui">
+    <span class="chip">Star AR</span>
+    <span id="loc" class="small">Loc: …</span>
+    <span id="time" class="small">Time: …</span>
+    <label class="small"><input id="show-below-horizon" type="checkbox"> Show below horizon</label>
+    <label class="small"><input id="flip-z" type="checkbox"> Flip Z (calibrate)</label>
+    <button id="ios-permission" style="display:none;">Enable Motion (iOS)</button>
+  </div>
+  <div class="notice small">Point your phone to the sky. Markers appear in the true direction of Polaris, Sirius, Betelgeuse.</div>
+
+  <!-- WebAR scene -->
+  <a-scene
+    vr-mode-ui="enabled:false"
+    renderer="logarithmicDepthBuffer: true;"
+    embedded
+    arjs="sourceType: webcam; debugUIEnabled: false;"
+  >
+    <!-- Camera with default device orientation -->
+    <a-camera id="camera" wasd-controls-enabled="false" look-controls="pointerLockEnabled: false"></a-camera>
+
+    <!-- Light to see markers -->
+    <a-entity light="type: ambient; intensity: 1"></a-entity>
+    <a-entity light="type: directional; intensity: 0.6" position="0 1 1"></a-entity>
+
+    <!-- Star markers (simple spheres + name labels) -->
+    <a-entity id="marker-polaris">
+      <a-sphere radius="0.6" color="#FFD54F"></a-sphere>
+      <a-entity position="0 1 0" text="value: Polaris; align: center; color: #fff; width: 4;"></a-entity>
+    </a-entity>
+
+    <a-entity id="marker-sirius">
+      <a-sphere radius="0.6" color="#76E3FF"></a-sphere>
+      <a-entity position="0 1 0" text="value: Sirius; align: center; color: #fff; width: 4;"></a-entity>
+    </a-entity>
+
+    <a-entity id="marker-betelgeuse">
+      <a-sphere radius="0.6" color="#FF8A65"></a-sphere>
+      <a-entity position="0 1 0" text="value: Betelgeuse; align: center; color: #fff; width: 5;"></a-entity>
+    </a-entity>
+  </a-scene>
+
+  <script>
+  // ---------- Utilities: degrees<->radians ----------
+  const d2r = d => d * Math.PI / 180;
+  const r2d = r => r * 180 / Math.PI;
+
+  // ---------- Tiny star catalog (J2000) ----------
+  // RA in hours, Dec in degrees
+  const STARS = [
+    { id: 'marker-polaris', name: 'Polaris',     ra_h: 2 + 31/60 + 49/3600, dec_d: 89 + 15/60 + 51/3600 },
+    { id: 'marker-sirius',  name: 'Sirius',      ra_h: 6 + 45/60 +  8.9/3600, dec_d: -(16 + 42/60 + 58/3600) },
+    { id: 'marker-betelgeuse', name: 'Betelgeuse', ra_h: 5 + 55/60 + 10.3/3600, dec_d: 7 + 24/60 + 25/3600 }
+  ];
+
+  // ---------- Astronomy: JD, GMST, LST, RA/Dec -> Alt/Az ----------
+  function julianDate(date) {
+    // Algorithm valid for Gregorian calendar dates
+    const t = date.getTime();
+    return (t / 86400000) + 2440587.5; // Unix epoch to JD
+  }
+
+  function gmst(date) {
+    // GMST in hours
+    const JD = julianDate(date);
+    const D = JD - 2451545.0;
+    let GMST = 18.697374558 + 24.06570982441908 * D;
+    GMST = ((GMST % 24) + 24) % 24;
+    return GMST;
+  }
+
+  function lst(date, longitude_deg) {
+    // LST (hours) for observer longitude (east positive)
+    const GMST = gmst(date);
+    let LST = GMST + (longitude_deg / 15);
+    LST = ((LST % 24) + 24) % 24;
+    return LST;
+  }
+
+  function raDecToAltAz(ra_hours, dec_deg, lat_deg, lon_deg, date) {
+    const LST = lst(date, lon_deg) * 15; // degrees
+    const HA = d2r( (LST - ra_hours*15 + 540) % 360 - 180 ); // Hour Angle in radians (-180..+180)
+    const dec = d2r(dec_deg);
+    const lat = d2r(lat_deg);
+
+    const sinAlt = Math.sin(dec)*Math.sin(lat) + Math.cos(dec)*Math.cos(lat)*Math.cos(HA);
+    const alt = Math.asin(sinAlt);
+
+    const y = Math.sin(HA);
+    const x = Math.cos(HA)*Math.sin(lat) - Math.tan(dec)*Math.cos(lat);
+    let az = Math.atan2(y, x); // radians, -PI..PI, 0 = North when corrected below
+    az = (az + 2*Math.PI) % (2*Math.PI); // 0..2PI
+    // Convert to degrees
+    return { alt_deg: r2d(alt), az_deg: r2d(az) };
+  }
+
+  // ---------- Alt/Az -> local ENU vector (then map to A-Frame XYZ) ----------
+  // ENU unit vector: E = cos(alt)*sin(az), N = cos(alt)*cos(az), U = sin(alt)
+  // Map to A-Frame (Y up, Z toward you). AR.js world forward is typically -Z.
+  function altAzToPosition(alt_deg, az_deg, distance, flipZ=false) {
+    const alt = d2r(alt_deg);
+    const az  = d2r(az_deg);
+    const E = Math.cos(alt) * Math.sin(az);
+    const N = Math.cos(alt) * Math.cos(az);
+    const U = Math.sin(alt);
+    const x = distance * E;
+    const y = distance * U;
+    const zForward = -distance * N;     // -N so North is forward (-Z)
+    const z = flipZ ? -zForward : zForward;
+    return { x, y, z };
+  }
+
+  // ---------- Geolocation ----------
+  let userLat = null, userLon = null;
+  const locEl = document.getElementById('loc');
+  const timeEl = document.getElementById('time');
+  const flipZEl = document.getElementById('flip-z');
+  const showBelowEl = document.getElementById('show-below-horizon');
+
+  function updateClock() {
+    const now = new Date();
+    timeEl.textContent = "Time: " + now.toLocaleString();
+  }
+  setInterval(updateClock, 1000); updateClock();
+
+  function gotLocation(pos) {
+    userLat = pos.coords.latitude;
+    userLon = pos.coords.longitude;
+    locEl.textContent = `Loc: ${userLat.toFixed(5)}, ${userLon.toFixed(5)}`;
+  }
+
+  function askGeolocation() {
+    if (!('geolocation' in navigator)) {
+      locEl.textContent = "Loc: not available";
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(gotLocation, console.warn, { enableHighAccuracy: true, maximumAge: 60000, timeout: 10000 });
+    // Watch for movement (optional)
+    navigator.geolocation.watchPosition(gotLocation, console.warn, { enableHighAccuracy: true, maximumAge: 60000, timeout: 10000 });
+  }
+  askGeolocation();
+
+  // ---------- iOS 13+ motion permission (if needed) ----------
+  function iosNeedsPermission() {
+    return typeof DeviceMotionEvent !== 'undefined' &&
+           typeof DeviceMotionEvent.requestPermission === 'function';
+  }
+  const iosBtn = document.getElementById('ios-permission');
+  if (iosNeedsPermission()) {
+    iosBtn.style.display = 'inline-block';
+    iosBtn.addEventListener('click', async () => {
+      try {
+        await DeviceMotionEvent.requestPermission();
+        await DeviceOrientationEvent.requestPermission?.();
+        iosBtn.style.display = 'none';
+      } catch(e) { alert('Motion permission denied'); }
+    });
+  }
+
+  // ---------- Create / update star markers ----------
+  const DISTANCE = 200; // meters-equivalent in scene units (just a visual distance)
+  function updateStars() {
+    if (userLat == null || userLon == null) return;
+    const now = new Date();
+    STARS.forEach(s => {
+      const { alt_deg, az_deg } = raDecToAltAz(s.ra_h, s.dec_d, userLat, userLon, now);
+      const above = alt_deg >= 0;
+      // Hide if below horizon unless the toggle is on
+      const show = above || showBelowEl.checked;
+      const el = document.getElementById(s.id);
+      el.setAttribute('visible', show);
+      if (!show) return;
+      const pos = altAzToPosition(alt_deg, az_deg, DISTANCE, flipZEl.checked);
+      el.setAttribute('position', `${pos.x} ${pos.y} ${pos.z}`);
+    });
+  }
+  // Update at start and every 2 seconds
+  setInterval(updateStars, 2000);
+  updateStars();
+  </script>
+</body>
+</html>
